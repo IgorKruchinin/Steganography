@@ -1,85 +1,71 @@
 import numpy as np
-import soundfile as sf
+from scipy.io import wavfile
+from scipy import signal
+import matplotlib.pyplot as plt
 
-INPUT_AUDIO1 = 'song.wav'
-INPUT_AUDIO2 = "sinus440.wav"
-STEGO_AUDIO1 = 'stego_song.wav'
-STEGO_AUDIO2 = "stego_sinus440.wav"
+from encode_and_check import *
+from fsk_modulation import *
 
-ALPHA = 0.3
-DELTA_0 = 37
-DELTA_1 = 187
-BLOCK_SIZE = 4096
+def create_test_container(duration=5.0, sample_rate=44100, frequency=440):
+    t = np.linspace(0, duration, int(sample_rate * duration), endpoint=False)
+    audio = (np.sin(2 * np.pi * frequency * t) * 0.5 * 32767).astype(np.int16)
+    return audio
 
-def embed_data(audio, bits):
-    stego = audio.copy()
-    num_blocks = min(len(bits), len(audio) // BLOCK_SIZE)
-    for i in range(num_blocks):
-        s = i * BLOCK_SIZE
-        block = audio[s:s+BLOCK_SIZE].copy()
-        d = DELTA_0 if bits[i] == 0 else DELTA_1
-        block[d:] += ALPHA * audio[s:s+BLOCK_SIZE-d]
-        stego[s:s+BLOCK_SIZE] = block
-    return stego
 
-def extract_data(stego, original, num_bits):
-    bits = []
-    num_blocks = min(num_bits, len(stego) // BLOCK_SIZE)
-    w = 5
-    for i in range(num_blocks):
-        s = i * BLOCK_SIZE
-        b_stego = stego[s:s+BLOCK_SIZE]
-        b_orig  = original[s:s+BLOCK_SIZE]
+def embed_message_in_audio(container, message, sample_rate=44100,
+                           bit_duration=0.01, stego_amplitude=0.05):
 
-        cep_s = np.fft.irfft(np.log(np.abs(np.fft.rfft(b_stego)) + 1e-10))
-        cep_o = np.fft.irfft(np.log(np.abs(np.fft.rfft(b_orig))  + 1e-10))
-        diff  = cep_s - cep_o
+    nibbles = encode_message(message)
 
-        p0 = np.max(diff[DELTA_0-w:DELTA_0+w+1])
-        p1 = np.max(diff[DELTA_1-w:DELTA_1+w+1])
-        bits.append(0 if p0 > p1 else 1)
-    return bits
+    fsk_signal = nibbles_to_fsk_signal(nibbles, sample_rate, bit_duration)
 
-def analyze(input_path: str, output_path: str, text: str):
-    print(f"Анализ {input_path}")
-    audio, sr = sf.read(input_path)
-    if len(audio.shape) > 1:
-        audio = np.mean(audio, axis=1)
+    fsk_scaled = (fsk_signal * stego_amplitude * 32767).astype(np.int16)
 
-    print(f"Частота дискретизации: {sr} Гц")
+    stego_container = container.copy()
 
-    bits = []
-    for char in text:
-        bits.extend([int(b) for b in format(ord(char), '08b')])
+    min_len = min(len(stego_container), len(fsk_scaled))
+    stego_container[:min_len] += fsk_scaled[:min_len]
 
-    print(f"Исходные биты ({len(bits)} шт): {bits[:16]}...")
+    stego_container = np.clip(stego_container, -32768, 32767).astype(np.int16)
 
-    stego = embed_data(audio, bits)
+    print(f"\nСообщение встроено в аудио-контейнер")
+    print(f"Длина контейнера: {len(container)} отсчетов ({len(container)/sample_rate:.2f} сек)")
+    print(f"Длина FSK-сигнала: {len(fsk_signal)} отсчетов ({len(fsk_signal)/sample_rate:.2f} сек)")
+    print(f"Количество полубайтов: {len(nibbles)}")
 
-    peak = np.max(np.abs(stego))
-    if peak > 1.0:
-        stego = stego / peak
+    return stego_container, nibbles, len(nibbles)
 
-    sf.write(output_path, stego, sr)
-    print("Данные успешно скрыты!")
 
-    extracted_bits = extract_data(stego, audio, len(bits))
-    print(f"Извлеченные биты: {extracted_bits[:16]}...")
+def extract_message_from_audio(stego_container, sample_rate=44100,
+                               bit_duration=0.01, expected_nibbles=None):
+    nyquist = sample_rate / 2
+    low = 1000 / nyquist
+    high = 5500 / nyquist
+    b, a = signal.butter(3, [low, high], btype='band')
+    filtered = signal.filtfilt(b, a, stego_container.astype(float))
 
-    if bits == extracted_bits:
-        print("УСПЕХ: Извлеченные данные полностью совпадают!")
-        decoded_text = ""
-        for i in range(0, len(extracted_bits), 8):
-            byte = extracted_bits[i:i+8]
-            if len(byte) == 8:
-                decoded_text += chr(int("".join(map(str, byte)), 2))
-        print(f"Скрытый текст: {decoded_text}")
+    max_val = np.max(np.abs(filtered))
+    if max_val > 0:
+        filtered = filtered / max_val
+
+    if expected_nibbles is not None:
+        samples_per_bit = int(sample_rate * bit_duration)
+        expected_samples = expected_nibbles * samples_per_bit
+        filtered = filtered[:expected_samples]
+        print(f"\nОграничиваем демодуляцию до {expected_samples} отсчетов ({expected_nibbles} полубайтов)")
+
+    nibbles = fsk_signal_to_nibbles(filtered, sample_rate, bit_duration)
+
+    print(f"\nИзвлечено полубайтов: {len(nibbles)}")
+
+    is_valid, verification_msg = verify_integrity(nibbles)
+
+    if is_valid and len(nibbles) > 1:
+        try:
+            message = decode_message(nibbles[:-1])
+            print(f"Декодированное сообщение: '{message}'")
+            return message, is_valid, verification_msg
+        except UnicodeDecodeError as e:
+            return None, False, f"ОШИБКА декодирования UTF-8: {e}"
     else:
-        print("ОШИБКА: Данные исказились.")
-        matches = sum(1 for a, b in zip(bits, extracted_bits) if a == b)
-        print(f"Совпадений: {matches}/{len(bits)}")
-
-if __name__ == "__main__":
-    secret = "HELLO"
-    analyze(INPUT_AUDIO1, STEGO_AUDIO1, secret)
-    analyze(INPUT_AUDIO2, STEGO_AUDIO2, secret)
+        return None, is_valid, verification_msg
